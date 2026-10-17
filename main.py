@@ -833,9 +833,7 @@ async def get_track(id: int, quality: str = "HI_RES_LOSSLESS", immersiveaudio: b
         "assetpresentation": "FULL",
         "immersiveaudio": immersiveaudio
     }
-    return await dispatch_playback_request(
-        lambda cred: make_playback_request_for_cred(cred, track_url, params=params)
-    )
+    return await make_playback_request(track_url, params=params)
 
 
 @app.get("/trackManifests/")
