@@ -922,6 +922,7 @@ async def search(
     i: Union[str, None] = Query(default=None, description="ISRC query"),
     offset: int = Query(default=0, ge=0),
     limit: int = Query(default=25, ge=1, le=500),
+    user_playlists: bool = Query(default=False, description="With p: playlists made by users as well"),
 ):
     """Search endpoint supporting track/artist/album/video/playlist queries via distinct params."""
     isrc_query = i.strip() if isinstance(i, str) else None
@@ -963,6 +964,18 @@ async def search(
             "offset": offset,
             "types": "VIDEOS",
             "countryCode": COUNTRY_CODE,
+        }),
+        # top-hits only knows the playlists of Tidal and of artists. Those made by
+        # users are in the search that Tidal's own website asks.
+        (p if user_playlists else None, "https://api.tidal.com/v2/search", {
+            "query": p,
+            "limit": limit,
+            "offset": offset,
+            "types": "PLAYLISTS",
+            "includeUserPlaylists": "true",
+            "countryCode": COUNTRY_CODE,
+            "locale": "en_US",
+            "deviceType": "BROWSER",
         }),
         (p, "https://api.tidal.com/v1/search/top-hits", {
             "query": p,

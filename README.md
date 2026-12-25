@@ -512,6 +512,10 @@ Specify only one of the following query fields:
 - `p`: `str` - playlist query
 - `i`: `str` - ISRC query
 
+With `p`:
+
+- `user_playlists`: `bool` (optional, default `false`) - playlists made by users as well
+
 Pagination:
 
 - `offset`: `int` (optional, default `0`, min `0`)
