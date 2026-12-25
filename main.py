@@ -3,11 +3,12 @@ import asyncio
 import json
 import os
 import random
+import re
 import time
 import uuid
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
-from typing import Any, AsyncIterator, Awaitable, Callable, Dict, List, Optional, Union
+from typing import Any, Awaitable, Callable, Dict, List, Optional, Union
 
 import httpx
 import uvicorn
@@ -113,13 +114,17 @@ app = FastAPI(
     lifespan=lifespan,
 )
 
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=["*"],
-    allow_credentials=False,
-    allow_methods=["*"],
-    allow_headers=["*"],
-)
+# Websites that may read answers from a browser. None unless they are named: any
+# page open on this computer could use the Tidal account otherwise.
+CORS_ORIGINS = [origin.strip() for origin in os.getenv("CORS_ORIGINS", "").split(",") if origin.strip()]
+if CORS_ORIGINS:
+    app.add_middleware(
+        CORSMiddleware,
+        allow_origins=CORS_ORIGINS,
+        allow_credentials=False,
+        allow_methods=["*"],
+        allow_headers=["*"],
+    )
 
 
 # Config (defaults act as fallback if token file missing)
@@ -170,7 +175,82 @@ DEV_MODE = os.getenv("DEV_MODE", "False").lower() in ("true", "1", "yes")
 
 _RATE_LIMIT_MAX_RETRIES = 3
 _RATE_LIMIT_BASE_DELAY = 1.0
-_RATE_LIMIT_MAX_DELAY = 10.0
+# All the waiting one request may do. Past this the client is told instead.
+_RATE_LIMIT_MAX_WAIT = 15.0
+
+# How long an account whose login is dead is left alone while others work.
+_DEAD_ACCOUNT_REST_SECONDS = 600
+
+
+class DeadAccountError(HTTPException):
+    """Tidal no longer takes this account's refresh token: it has to sign in again."""
+
+    def __init__(self, reason: Optional[str]):
+        super().__init__(status_code=401, detail=f"Tidal Auth Error: {reason}")
+
+
+class TidalError(HTTPException):
+    """A request that Tidal refused, with its own words for why."""
+
+    def __init__(self, resp: httpx.Response):
+        self.sub_status = _sub_status(resp)
+        retry_after = resp.headers.get("Retry-After")
+        super().__init__(
+            # A 401 tells clients that the login is no good, which a song that
+            # cannot be played says nothing about.
+            status_code=422 if _is_about_the_song(resp) else resp.status_code,
+            detail=_tidal_message(resp) or "Upstream API error",
+            headers={"Retry-After": retry_after} if retry_after else None,
+        )
+
+    @property
+    def body(self) -> dict:
+        if self.sub_status is None:
+            return {"detail": self.detail}
+        return {"detail": self.detail, "subStatus": self.sub_status}
+
+
+@app.exception_handler(TidalError)
+async def _tidal_error_response(_request: Request, exc: TidalError):
+    return JSONResponse(status_code=exc.status_code, content=exc.body, headers=exc.headers)
+
+
+def _error_json(resp: httpx.Response) -> dict:
+    try:
+        data = resp.json()
+    except ValueError:
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def _sub_status(resp: httpx.Response) -> Optional[int]:
+    value = _error_json(resp).get("subStatus")
+    return value if isinstance(value, int) else None
+
+
+def _tidal_message(resp: httpx.Response) -> Optional[str]:
+    data = _error_json(resp)
+    message = data.get("userMessage")
+    # openapi.tidal.com answers in JSON:API instead.
+    errors = data.get("errors")
+    if not message and isinstance(errors, list) and errors and isinstance(errors[0], dict):
+        message = errors[0].get("detail")
+    return message if isinstance(message, str) and message else None
+
+
+def _is_about_the_song(resp: httpx.Response) -> bool:
+    """Whether a 401 refuses the song (4005 and its neighbours) rather than the token (11002, 11003)."""
+    return resp.status_code == 401 and 4000 <= (_sub_status(resp) or 0) < 5000
+
+
+def _rate_limit_delay(resp: httpx.Response, attempt: int) -> float:
+    """Seconds until the next try: as long as Tidal asks for, and longer each time in any case."""
+    delay = _RATE_LIMIT_BASE_DELAY * (2 ** attempt)
+    try:
+        return max(delay, float(resp.headers.get("Retry-After", 0)))
+    except ValueError:
+        return delay
+
 
 def _log_response(method: str, url: str, resp: httpx.Response):
     if not DEV_MODE:
@@ -360,10 +440,15 @@ if _creds:
     REFRESH_TOKEN = _creds[0]["refresh_token"]
 
 
-def _pick_credential() -> dict:
+def _is_alive(cred: dict) -> bool:
+    return time.time() >= cred.get("dead_until", 0)
+
+
+def _credentials_to_try() -> List[dict]:
+    """Every account in random order, those with a dead login last."""
     if not _creds:
         raise HTTPException(status_code=500, detail="No Tidal credentials available; populate token.json")
-    return random.choice(_creds)
+    return sorted(random.sample(_creds, len(_creds)), key=lambda cred: not _is_alive(cred))
 
 
 def _lock_for_cred(cred: dict) -> asyncio.Lock:
@@ -386,6 +471,7 @@ class PlaybackCredentialPool:
 
     @property
     def size(self) -> int:
+        """The accounts in rotation, which one with a dead login is not."""
         return self._size
 
     @property
@@ -400,19 +486,20 @@ class PlaybackCredentialPool:
         except asyncio.QueueEmpty:
             return None
 
+    async def acquire(self) -> dict:
+        return self.try_acquire() or await self._available.get()
+
     def release(self, cred: dict) -> None:
         self._available.put_nowait(cred)
 
-    @asynccontextmanager
-    async def lease(self) -> AsyncIterator[dict]:
-        if self._size == 0:
-            raise HTTPException(status_code=500, detail="No Tidal playback credentials available; populate token.json")
+    def rest(self, cred: dict) -> None:
+        """Keep a leased account out of the rotation for a while instead of releasing it."""
+        self._size -= 1
+        asyncio.get_running_loop().call_later(_DEAD_ACCOUNT_REST_SECONDS, self._rejoin, cred)
 
-        cred = await self._available.get()
-        try:
-            yield cred
-        finally:
-            self.release(cred)
+    def _rejoin(self, cred: dict) -> None:
+        self._size += 1
+        self.release(cred)
 
 
 _playback_pool = PlaybackCredentialPool(_creds)
@@ -425,7 +512,7 @@ class PlaybackJob:
     created_at: float
     state: str = "pending"
     result: Any = None
-    error: Optional[str] = None
+    error: Optional[dict] = None
     error_status: int = 500
     finished_at: Optional[float] = None
     task: Optional[asyncio.Task] = None
@@ -483,25 +570,47 @@ def _pending_playback_response(job: PlaybackJob) -> JSONResponse:
     )
 
 
+async def _on_playback_account(operation: Callable[[dict], Awaitable[Any]], cred: Optional[dict] = None):
+    """Run `operation` in an account's exclusive slot, and on another account if that one's login is dead."""
+    while True:
+        cred = cred or await _playback_pool.acquire()
+        resting = False
+        try:
+            return await operation(cred)
+        except DeadAccountError:
+            if _playback_pool.size == 1:
+                raise
+            _playback_pool.rest(cred)
+            resting = True
+        finally:
+            if not resting:
+                _playback_pool.release(cred)
+        cred = None
+
+
 async def _run_queued_playback_job(job: PlaybackJob) -> None:
+    operation = job.operation
+
+    async def started(cred: dict):
+        job.state = "processing"
+        if operation is None:
+            raise RuntimeError("Playback operation is missing")
+        return await operation(cred)
+
     try:
-        async with _playback_pool.lease() as cred:
-            job.state = "processing"
-            if job.operation is None:
-                raise RuntimeError("Playback operation is missing")
-            job.result = await job.operation(cred)
-            job.state = "completed"
+        job.result = await _on_playback_account(started)
+        job.state = "completed"
     except asyncio.CancelledError:
         job.state = "cancelled"
         raise
     except HTTPException as exc:
         job.state = "failed"
-        job.error = str(exc.detail)
+        job.error = exc.body if isinstance(exc, TidalError) else {"detail": str(exc.detail)}
         job.error_status = exc.status_code
     except Exception:
         logger.exception("Queued playback request %s failed", job.request_id)
         job.state = "failed"
-        job.error = "Playback request failed"
+        job.error = {"detail": "Playback request failed"}
         job.error_status = 500
     finally:
         job.finished_at = time.time()
@@ -512,10 +621,7 @@ async def dispatch_playback_request(operation: Callable[[dict], Awaitable[Any]])
     """Run immediately when possible; otherwise return a pollable 202 job."""
     cred = _playback_pool.try_acquire()
     if cred is not None:
-        try:
-            return await operation(cred)
-        finally:
-            _playback_pool.release(cred)
+        return await _on_playback_account(operation, cred)
 
     _prune_playback_jobs()
     job = PlaybackJob(
@@ -545,13 +651,18 @@ async def get_http_client() -> httpx.AsyncClient:
     return _http_client
 
 
-async def refresh_tidal_token(cred: Optional[dict] = None):
-    """Refresh a token for the provided credential set."""
-    cred = cred or _pick_credential()
+def _held_token(cred: dict, rejected: Optional[str]) -> Optional[str]:
+    """The account's token while it is good: not expired, and not the one Tidal just turned down."""
+    token = cred["access_token"]
+    return token if token and token != rejected and time.time() < cred["expires_at"] else None
 
+
+async def refresh_tidal_token(cred: dict, rejected: Optional[str] = None):
+    """Refresh a token for the provided credential set."""
     async with _lock_for_cred(cred):
-        if cred["access_token"] and time.time() < cred["expires_at"]:
-            return cred["access_token"]
+        # Whoever held the lock before may have done it already.
+        if token := _held_token(cred, rejected):
+            return token
 
         if USE_PROXIES and ROTATE_PROXIES_ON_REFRESH:
             await update_global_client(force_new_proxy=True)
@@ -577,7 +688,9 @@ async def refresh_tidal_token(cred: Optional[dict] = None):
                         error_data = res.json()
                         if error_data.get("error") in ["invalid_client", "invalid_grant"]:
                             logger.error(f"Tidal Auth Error: {error_data}")
-                            raise HTTPException(status_code=401, detail=f"Tidal Auth Error: {error_data.get('error_description')}")
+                            cred["access_token"] = None
+                            cred["dead_until"] = time.time() + _DEAD_ACCOUNT_REST_SECONDS
+                            raise DeadAccountError(error_data.get("error_description"))
                     except ValueError:
                         pass
 
@@ -588,6 +701,7 @@ async def refresh_tidal_token(cred: Optional[dict] = None):
 
                 cred["access_token"] = new_token
                 cred["expires_at"] = time.time() + expires_in - 60
+                cred["dead_until"] = 0
 
                 return new_token
             except httpx.RequestError as e:
@@ -595,45 +709,119 @@ async def refresh_tidal_token(cred: Optional[dict] = None):
                     logger.warning(f"Proxy failed during token refresh: {e}. Healing proxy...")
                     await update_global_client(force_new_proxy=True)
                     continue
-                raise HTTPException(status_code=401, detail=f"Token refresh failed: {str(e)}")
+                raise _connection_error(e)
             except httpx.HTTPStatusError as e:
                 if USE_PROXIES and e.response.status_code in [403, 429] and attempt < max_retries - 1:
                     logger.warning(f"Proxy blocked during token refresh ({e.response.status_code}). Healing proxy...")
                     await update_global_client(force_new_proxy=True)
                     continue
-                raise HTTPException(status_code=401, detail=f"Token refresh failed: {str(e)}")
+                # Tidal having a bad moment, which says nothing about the login.
+                raise HTTPException(status_code=503, detail=f"Token refresh failed: {str(e)}")
 
 
-async def get_tidal_token(force_refresh: bool = False):
-    return await get_tidal_token_for_cred(force_refresh=force_refresh)
+def _connection_error(exc: httpx.RequestError) -> HTTPException:
+    if isinstance(exc, httpx.TimeoutException):
+        return HTTPException(status_code=504, detail="Tidal took too long to answer")
+    return HTTPException(status_code=503, detail="Connection error to Tidal")
 
 
-async def get_tidal_token_for_cred(force_refresh: bool = False, cred: Optional[dict] = None):
-    """Retrieve an access token for a specific credential; pick random if not provided."""
-    cred = cred or _pick_credential()
-
-    if not force_refresh and cred["access_token"] and time.time() < cred["expires_at"]:
-        return cred["access_token"], cred
-
-    token = await refresh_tidal_token(cred)
-    return token, cred
-
-
-async def get_catalog_token_for_cred(force_refresh: bool = False, cred: Optional[dict] = None):
-    """Return the unrestricted catalog credential, falling back for compatibility."""
+async def get_tidal_token_for_cred(cred: Optional[dict] = None, rejected: Optional[str] = None):
+    """
+    An access token for a specific credential, or for any one that works.
+    `rejected` is a token that Tidal just answered with 401: it is not handed out again.
+    """
     if cred is not None:
-        return await get_tidal_token_for_cred(force_refresh=force_refresh, cred=cred)
-    if _catalog_cred is not None:
-        return await get_tidal_token_for_cred(force_refresh=force_refresh, cred=_catalog_cred)
-    if CATALOG_TOKEN:
+        return _held_token(cred, rejected) or await refresh_tidal_token(cred, rejected), cred
+
+    dead: Optional[DeadAccountError] = None
+    for candidate in _credentials_to_try():
+        try:
+            return await get_tidal_token_for_cred(candidate, rejected)
+        except DeadAccountError as exc:
+            dead = exc
+    raise dead
+
+
+async def get_catalog_token_for_cred(cred: Optional[dict] = None, rejected: Optional[str] = None):
+    """Return the unrestricted catalog credential, falling back for compatibility."""
+    cred = cred or _catalog_cred
+    if cred is None and CATALOG_TOKEN and (rejected != CATALOG_TOKEN or not _creds):
         return CATALOG_TOKEN, None
-    return await get_tidal_token_for_cred(force_refresh=force_refresh)
+
+    # Any account can answer for the catalogue, so a dead login need not fail it.
+    others = any(other is not cred and _is_alive(other) for other in _creds)
+    if cred is not None and (_is_alive(cred) or not others):
+        try:
+            return await get_tidal_token_for_cred(cred, rejected)
+        except DeadAccountError:
+            if not others:
+                raise
+    return await get_tidal_token_for_cred(rejected=rejected)
 
 
-async def _get_request_token(*, catalog: bool, force_refresh: bool = False, cred: Optional[dict] = None):
+async def _get_request_token(*, catalog: bool, cred: Optional[dict] = None, rejected: Optional[str] = None):
     if catalog:
-        return await get_catalog_token_for_cred(force_refresh=force_refresh, cred=cred)
-    return await get_tidal_token_for_cred(force_refresh=force_refresh, cred=cred)
+        return await get_catalog_token_for_cred(cred, rejected)
+    return await get_tidal_token_for_cred(cred, rejected)
+
+
+class CatalogCache:
+    """
+    What Tidal answered to catalog lookups, for a while, and one request for all
+    who ask the same at once. Kept as it came rather than parsed: the endpoints
+    write into what they are given, which has to be each one's own copy.
+    """
+
+    def __init__(self, max_bytes: int):
+        self.max_bytes = max_bytes
+        self._size = 0
+        self._held: Dict[tuple, tuple[float, bytes]] = {}
+        self._asking: Dict[tuple, asyncio.Task] = {}
+
+    async def get(self, key: tuple, seconds: int, fetch: Callable[[], Awaitable[bytes]]) -> bytes:
+        held = self._held.get(key)
+        if held and time.time() < held[0]:
+            return held[1]
+        task = self._asking.get(key)
+        if task is None:
+            task = asyncio.create_task(self._ask(key, seconds, fetch))
+            self._asking[key] = task
+        # Whoever asked first may leave; the others still want the answer.
+        return await asyncio.shield(task)
+
+    async def _ask(self, key: tuple, seconds: int, fetch: Callable[[], Awaitable[bytes]]) -> bytes:
+        try:
+            body = await fetch()
+            self._drop(key)
+            self._held[key] = (time.time() + seconds, body)
+            self._size += len(body)
+            while self._size > self.max_bytes:
+                self._drop(next(iter(self._held)))
+            return body
+        finally:
+            del self._asking[key]
+
+    def _drop(self, key: tuple) -> None:
+        if held := self._held.pop(key, None):
+            self._size -= len(held[1])
+
+
+_catalog_cache = CatalogCache(int(float(os.getenv("CACHE_MAX_MB") or 64) * 1024 * 1024))
+
+# How long an answer is kept, by the first pattern its address fits. What fits
+# none is not kept: lyrics, for one, which clients save for themselves.
+_CACHE_SECONDS = [
+    (re.compile(pattern), seconds)
+    for pattern, seconds in (
+        (r"/v[12]/search|/v1/playlists/", 5 * 60),
+        (r"/v1/tracks/\d+/recommendations$|/v1/artists/|/v1/pages/mix$|/relationships/similar", 30 * 60),
+        (r"/v1/tracks(/\d+/?)?$|/v1/albums/|/v1/pages/album$", 60 * 60),
+    )
+]
+
+
+def _cache_seconds(url: str) -> int:
+    return next((seconds for pattern, seconds in _CACHE_SECONDS if pattern.search(url)), 0)
 
 
 async def make_request(
@@ -644,60 +832,8 @@ async def make_request(
     *,
     catalog: bool = True,
 ):
-    if token is None:
-        token, cred = await _get_request_token(catalog=catalog, cred=cred)
-    client = await get_http_client()
-    headers = {"authorization": f"Bearer {token}"}
-
-    try:
-        for attempt in range(_RATE_LIMIT_MAX_RETRIES + 1):
-            resp = await client.get(url, headers=headers, params=params)
-            _log_response("GET", url, resp)
-
-            if resp.status_code == 401:
-                token, cred = await _get_request_token(catalog=catalog, force_refresh=True, cred=cred)
-                headers = {"authorization": f"Bearer {token}"}
-                resp = await client.get(url, headers=headers, params=params)
-                _log_response("GET (retry after 401)", url, resp)
-
-            if resp.status_code == 429 and attempt < _RATE_LIMIT_MAX_RETRIES:
-                delay = min(_RATE_LIMIT_BASE_DELAY * (2 ** attempt), _RATE_LIMIT_MAX_DELAY)
-                retry_after = resp.headers.get("Retry-After")
-                if retry_after:
-                    try:
-                        delay = min(delay, max(float(retry_after), 0))
-                    except ValueError:
-                        pass
-                delay = min(delay, _RATE_LIMIT_MAX_DELAY)
-                logger.warning("Upstream 429 for %s, retrying in %.1fs (attempt %d/%d)", url, delay, attempt + 1, _RATE_LIMIT_MAX_RETRIES)
-                await asyncio.sleep(delay)
-                continue
-
-            if resp.status_code == 404:
-                fresh_token, fresh_cred = await _get_request_token(catalog=catalog, force_refresh=True, cred=cred)
-                if fresh_token != token:
-                    headers = {"authorization": f"Bearer {fresh_token}"}
-                    resp = await client.get(url, headers=headers, params=params)
-                    _log_response("GET (retry after 404 token refresh)", url, resp)
-                    token, cred = fresh_token, fresh_cred
-
-            break
-
-        resp.raise_for_status()
-        return {"version": API_VERSION, "data": resp.json()}
-    except httpx.HTTPStatusError as e:
-        logger.error(
-            "Upstream API error %s %s %s",
-            e.response.status_code,
-            url,
-            e.response.text[:1000],
-            exc_info=e,
-        )
-        raise HTTPException(status_code=e.response.status_code, detail="Upstream API error")
-    except httpx.RequestError as e:
-        if isinstance(e, httpx.TimeoutException):
-            raise HTTPException(status_code=429, detail="Upstream timeout")
-        raise HTTPException(status_code=503, detail="Connection error to Tidal")
+    data, _, _ = await authed_get_json(url, params=params, token=token, cred=cred, catalog=catalog)
+    return {"version": API_VERSION, "data": data}
 
 
 async def authed_get_json(
@@ -708,50 +844,60 @@ async def authed_get_json(
     cred: Optional[dict] = None,
     catalog: bool = True,
 ):
-    """Perform an authenticated GET, retrying once on 401. Returns payload with updated token/cred."""
+    """
+    Perform an authenticated GET. Returns payload with updated token/cred.
+    A catalog lookup may be answered from the cache; playback never is, as its links expire.
+    """
+    seconds = _cache_seconds(url) if catalog and _catalog_cache.max_bytes > 0 else 0
+    if not seconds:
+        resp, token, cred = await _authed_get(url, params, token, cred, catalog)
+        return resp.json(), token, cred
 
+    async def fetch() -> bytes:
+        resp, _, _ = await _authed_get(url, params, token, cred, catalog)
+        resp.json()  # Only what can be read again is worth keeping.
+        return resp.content
+
+    key = (url, tuple(sorted((name, str(value)) for name, value in (params or {}).items())))
+    return json.loads(await _catalog_cache.get(key, seconds, fetch)), token, cred
+
+
+async def _authed_get(url: str, params: Optional[dict], token: Optional[str], cred: Optional[dict], catalog: bool):
+    """
+    One GET, with a new token if Tidal turns the first one down, and again later
+    if it asks for patience. Returns the response with updated token/cred.
+    """
     if token is None:
         token, cred = await _get_request_token(catalog=catalog, cred=cred)
 
     client = await get_http_client()
-    headers = {"authorization": f"Bearer {token}"}
+    renewed = False
+    attempt = 0
+    waited = 0.0
 
     try:
-        for attempt in range(_RATE_LIMIT_MAX_RETRIES + 1):
-            resp = await client.get(url, headers=headers, params=params)
+        while True:
+            resp = await client.get(url, headers={"authorization": f"Bearer {token}"}, params=params)
             _log_response("GET", url, resp)
 
-            if resp.status_code == 401:
-                token, cred = await _get_request_token(catalog=catalog, force_refresh=True, cred=cred)
-                headers["authorization"] = f"Bearer {token}"
-                resp = await client.get(url, headers=headers, params=params)
-                _log_response("GET (retry after 401)", url, resp)
-
-            if resp.status_code == 429 and attempt < _RATE_LIMIT_MAX_RETRIES:
-                delay = min(_RATE_LIMIT_BASE_DELAY * (2 ** attempt), _RATE_LIMIT_MAX_DELAY)
-                retry_after = resp.headers.get("Retry-After")
-                if retry_after:
-                    try:
-                        delay = min(delay, max(float(retry_after), 0))
-                    except ValueError:
-                        pass
-                delay = min(delay, _RATE_LIMIT_MAX_DELAY)
-                logger.warning("Upstream 429 for %s, retrying in %.1fs (attempt %d/%d)", url, delay, attempt + 1, _RATE_LIMIT_MAX_RETRIES)
-                await asyncio.sleep(delay)
+            if resp.status_code == 401 and not renewed and not _is_about_the_song(resp):
+                token, cred = await _get_request_token(catalog=catalog, cred=cred, rejected=token)
+                renewed = True
                 continue
 
-            if resp.status_code == 404:
-                fresh_token, fresh_cred = await _get_request_token(catalog=catalog, force_refresh=True, cred=cred)
-                if fresh_token != token:
-                    headers["authorization"] = f"Bearer {fresh_token}"
-                    resp = await client.get(url, headers=headers, params=params)
-                    _log_response("GET (retry after 404 token refresh)", url, resp)
-                    token, cred = fresh_token, fresh_cred
+            if resp.status_code == 429 and attempt < _RATE_LIMIT_MAX_RETRIES:
+                delay = _rate_limit_delay(resp, attempt)
+                if waited + delay <= _RATE_LIMIT_MAX_WAIT:
+                    attempt += 1
+                    waited += delay
+                    logger.warning("Upstream 429 for %s, retrying in %.1fs (attempt %d/%d)", url, delay, attempt, _RATE_LIMIT_MAX_RETRIES)
+                    await asyncio.sleep(delay)
+                    continue
 
             break
 
         resp.raise_for_status()
-        return resp.json(), token, cred
+        return resp, token, cred
     except httpx.HTTPStatusError as e:
         logger.error(
             "Upstream API error %s %s %s",
@@ -760,11 +906,9 @@ async def authed_get_json(
             e.response.text[:1000],
             exc_info=e,
         )
-        raise HTTPException(status_code=e.response.status_code, detail="Upstream API error")
+        raise TidalError(e.response)
     except httpx.RequestError as e:
-        if isinstance(e, httpx.TimeoutException):
-            raise HTTPException(status_code=429, detail="Upstream timeout")
-        raise HTTPException(status_code=503, detail="Connection error to Tidal")
+        raise _connection_error(e)
 
 
 async def make_playback_request_for_cred(cred: dict, url: str, params: Optional[dict] = None):
@@ -774,8 +918,7 @@ async def make_playback_request_for_cred(cred: dict, url: str, params: Optional[
 
 async def make_playback_request(url: str, params: Optional[dict] = None):
     """Run one complete playback operation in an exclusive account slot."""
-    async with _playback_pool.lease() as cred:
-        return await make_playback_request_for_cred(cred, url, params=params)
+    return await _on_playback_account(lambda cred: make_playback_request_for_cred(cred, url, params=params))
 
 
 @app.get("/playback/requests/{request_id}")
@@ -797,7 +940,7 @@ async def get_playback_request(request_id: str):
         )
     return JSONResponse(
         status_code=job.error_status,
-        content={**_playback_job_payload(job), "detail": job.error or "Playback request failed"},
+        content={**_playback_job_payload(job), **(job.error or {"detail": "Playback request failed"})},
     )
 
 
@@ -889,7 +1032,7 @@ async def widevine_proxy(request: Request):
             _log_response(request.method, url, resp)
 
             if resp.status_code == 401:
-                token, cred = await get_tidal_token_for_cred(force_refresh=True, cred=cred)
+                token, cred = await get_tidal_token_for_cred(cred, rejected=token)
                 headers["authorization"] = f"Bearer {token}"
                 resp = await client.request(request.method, url, headers=headers, content=body)
                 _log_response(f"{request.method} (retry)", url, resp)
@@ -1528,4 +1671,5 @@ async def get_video(
 
 
 if __name__ == "__main__":
-    uvicorn.run(app, host="0.0.0.0", port=8000)
+    # Whoever can reach this uses the Tidal account, so only this computer can unless told otherwise.
+    uvicorn.run(app, host=os.getenv("HOST") or "127.0.0.1", port=int(os.getenv("PORT") or 8000))

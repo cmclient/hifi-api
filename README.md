@@ -22,6 +22,14 @@ Install main API dependencies with `pip install -r requirements.txt` in the proj
 
 You can configure the application using environment variables or an `.env` file. See `.env.example` for a template.
 
+**Who can reach it:**
+- `HOST` (default: `127.0.0.1`): the address `python main.py` listens on. There is no password, and whoever can reach it uses your Tidal account, so by default that is this computer alone. `0.0.0.0` opens it to the network. With Docker, `docker-compose.yml` decides instead.
+- `PORT` (default: `8000`).
+- `CORS_ORIGINS` (default: none): websites that may use it from a browser, separated by commas, such as `https://player.example.com`. `*` lets in every website.
+
+**Cache:**
+- `CACHE_MAX_MB` (default: `64`): memory for catalog answers, the oldest dropped first. `0` turns the cache off. Tracks, albums and ISRC lookups are kept for an hour, artists, similar ones, recommendations and mixes for half an hour, search and playlists for five minutes. Identical lookups made at once share one request to Tidal. Streams, lyrics and errors are never kept, and a restart empties it.
+
 **Proxy Configuration:**
 - `USE_PROXIES` (default: `False`): Set to `True` to enable proxy support.
 - `PROXIES_FILE` (default: `proxies.txt`): Path to a text file containing a list of proxies (one per line). Format: `http(s)://user:pass@hostname:port`
@@ -91,12 +99,27 @@ Run the server with:
 python3 main.py
 ```
 
-By default, it listens on `0.0.0.0:8000` (could be the open internet - beware!).
+By default, it listens on `127.0.0.1:8000`, which only this computer can reach. See `HOST` above.
 
 > [!IMPORTANT]
 > Make sure your `token.json` is in the folder that you RUN the script (do not just double click the script) - or place your creds into `.env`.
 
 ## Notes
+
+### Errors
+
+An error carries Tidal's own words, and its `subStatus` where there is one:
+
+```json
+{ "detail": "Asset is not ready for playback", "subStatus": 4005 }
+```
+
+- `401`: the Tidal login behind this server does not work. With several accounts, one whose login is dead is left out for ten minutes at a time and the others answer.
+- `422`: Tidal will not play this song on this account (it says so with a `401` and a `subStatus` in the 4000s).
+- `429`: Tidal asked for more patience than one request can have. `Retry-After` says how much, where Tidal does.
+- `503` and `504`: Tidal could not be reached, or did not answer in time.
+
+`python -m unittest tests.test_reliability` checks all of this without a network or an account.
 
 ### Region-locking
 
