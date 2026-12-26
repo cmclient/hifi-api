@@ -1256,6 +1256,8 @@ Provide `id` or `f`.
 - `id`: `int` (optional) - fetch artist metadata and generated cover URL.
 - `f`: `int` (optional) - fetch artist releases and aggregate tracks.
 - `skip_tracks`: `bool` (optional, default `false`) - with `f`, skip album-track aggregation and return top tracks.
+- `albums_limit`: `int` (optional, default `100`, min `1`, max `1000`) - with `f`, how many albums to return, and how many EPs and singles besides. Tidal lists every edition of a record on its own and gives a hundred at a time, so an artist with a long career needs more than the default. Without `skip_tracks`, each release is one more request to Tidal.
+- `tracks_limit`: `int` (optional, default `15`, min `1`, max `100`) - with `skip_tracks`, how many top tracks to return.
 
 #### Response
 

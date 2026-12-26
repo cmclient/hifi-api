@@ -1365,17 +1365,55 @@ async def get_similar_albums(
     }
 
 
+# Tidal hands out an artist's releases this many at a time, and no more.
+_RELEASES_PAGE = 100
+
+
+async def _artist_releases(artist_id: int, kind: Optional[str], limit: int, token: Optional[str], cred: Optional[dict]) -> List[dict]:
+    """
+    An artist's albums, or those of the `kind` that Tidal filters by, newest
+    first. It lists every edition of a record, so a long career runs to many
+    pages. A page that fails after the first leaves a gap rather than nothing.
+    """
+
+    async def page(offset: int) -> dict:
+        params = {"countryCode": COUNTRY_CODE, "limit": min(limit - offset, _RELEASES_PAGE)}
+        if offset:
+            params["offset"] = offset
+        if kind:
+            params["filter"] = kind
+        data, _, _ = await authed_get_json(
+            f"https://api.tidal.com/v1/artists/{artist_id}/albums", params=params, token=token, cred=cred
+        )
+        return data if isinstance(data, dict) else {"items": data}
+
+    first = await page(0)
+    releases = list(first.get("items") or [])
+    total = min(first.get("totalNumberOfItems") or 0, limit)
+    rest = await asyncio.gather(*(page(offset) for offset in range(_RELEASES_PAGE, total, _RELEASES_PAGE)), return_exceptions=True)
+    for data in rest:
+        if isinstance(data, BaseException):
+            logger.warning("Error fetching more artist releases: %s", data)
+        else:
+            releases.extend(data.get("items") or [])
+    return releases
+
+
 @app.get("/artist/")
 async def get_artist(
     id: Optional[int] = Query(default=None),
     f: Optional[int] = Query(default=None),
     skip_tracks: bool = Query(default=False),
+    albums_limit: int = Query(default=100, ge=1, le=1000),
+    tracks_limit: int = Query(default=15, ge=1, le=100),
 ):
     """Artist detail or album+track aggregation.
 
     - id: basic artist metadata + cover URLs
-    - f: fetch artist albums page and aggregate tracks across albums (capped concurrency)
-    - skip_tracks: if true, returns only albums without aggregating tracks (when using 'f')
+    - f: fetch artist releases and aggregate tracks across them (capped concurrency)
+    - skip_tracks: if true, returns the releases with the artist's top tracks, without aggregating (when using 'f')
+    - albums_limit: how many albums, and how many EPs and singles besides
+    - tracks_limit: how many top tracks (when using 'skip_tracks')
     """
 
     if id is None and f is None:
@@ -1411,19 +1449,16 @@ async def get_artist(
         return {"version": API_VERSION, "artist": artist_data, "cover": cover}
 
     # Fetch albums and singles/EPs directly in parallel
-    albums_url = f"https://api.tidal.com/v1/artists/{f}/albums"
-    common_params = {"countryCode": COUNTRY_CODE, "limit": 100}
-
     tasks = [
-        authed_get_json(albums_url, params=common_params, token=token, cred=cred),
-        authed_get_json(albums_url, params={**common_params, "filter": "EPSANDSINGLES"}, token=token, cred=cred),
+        _artist_releases(f, None, albums_limit, token, cred),
+        _artist_releases(f, "EPSANDSINGLES", albums_limit, token, cred),
     ]
 
     if skip_tracks:
         tasks.append(
             authed_get_json(
                 f"https://api.tidal.com/v1/artists/{f}/toptracks",
-                params={"countryCode": COUNTRY_CODE, "limit": 15},
+                params={"countryCode": COUNTRY_CODE, "limit": tracks_limit},
                 token=token,
                 cred=cred
             )
@@ -1436,14 +1471,11 @@ async def get_artist(
 
     # Process albums (first 2 results)
     for res in results[:2]:
-        if isinstance(res, tuple) and len(res) > 0:
-            data = res[0]
-            items = data.get("items", []) if isinstance(data, dict) else data
-            if isinstance(items, list):
-                for item in items:
-                    if isinstance(item, dict) and item.get("id") and item["id"] not in seen_ids:
-                        unique_releases.append(item)
-                        seen_ids.add(item["id"])
+        if isinstance(res, list):
+            for item in res:
+                if isinstance(item, dict) and item.get("id") and item["id"] not in seen_ids:
+                    unique_releases.append(item)
+                    seen_ids.add(item["id"])
         elif isinstance(res, Exception):
             logger.warning("Error fetching artist releases: %s", res)
 

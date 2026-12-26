@@ -272,6 +272,51 @@ class Reliability(unittest.IsolatedAsyncioTestCase):
         go.set()
         self.assertEqual(await second, b"{}")
 
+    # ── an artist's releases ──
+
+    def discography(self, albums, singles, broken=()):
+        """Answers for an artist with that many of each, a hundred at a time, but for the `broken` offsets."""
+
+        def answer(request):
+            if request.url.host == "auth.tidal.com":
+                return httpx.Response(200, json={"access_token": "a", "expires_in": 3600})
+            asked = request.url.params
+            self.tidal.asked.append((request.url.path, asked.get("filter"), int(asked.get("offset", 0)), int(asked["limit"])))
+            if request.url.path.endswith("/toptracks"):
+                return httpx.Response(200, json={"items": [{"id": n} for n in range(int(asked["limit"]))]})
+            start, count = (10_000, singles) if asked.get("filter") else (1, albums)
+            offset, limit = int(asked.get("offset", 0)), int(asked["limit"])
+            if offset in broken:
+                return httpx.Response(500)
+            ids = range(start + offset, start + min(offset + min(limit, 100), count))
+            return httpx.Response(200, json={"items": [{"id": id} for id in ids], "totalNumberOfItems": count})
+
+        main._http_client = httpx.AsyncClient(transport=httpx.MockTransport(answer))
+        self.addAsyncCleanup(main._http_client.aclose)
+
+    async def test_an_artists_releases_are_the_first_hundred_unless_more_are_asked_for(self):
+        self.discography(albums=250, singles=30)
+        body = (await self.get("/artist/?f=1&skip_tracks=true")).json()
+        self.assertEqual((len(body["albums"]["items"]), len(body["tracks"])), (130, 15))
+        self.assertEqual(len(self.tidal.asked), 3)
+
+    async def test_all_of_an_artists_releases_in_order(self):
+        self.discography(albums=250, singles=130)
+        body = (await self.get("/artist/?f=1&skip_tracks=true&albums_limit=1000&tracks_limit=50")).json()
+        self.assertEqual([a["id"] for a in body["albums"]["items"]], [*range(1, 251), *range(10_000, 10_130)])
+        self.assertEqual(len(body["tracks"]), 50)
+        self.assertEqual(len(self.tidal.asked), 6)
+
+    async def test_releases_stop_at_the_limit(self):
+        self.discography(albums=250, singles=0)
+        body = (await self.get("/artist/?f=1&skip_tracks=true&albums_limit=130")).json()
+        self.assertEqual(len(body["albums"]["items"]), 130)
+
+    async def test_a_page_of_releases_that_fails_is_a_gap(self):
+        self.discography(albums=250, singles=0, broken=(100,))
+        body = (await self.get("/artist/?f=1&skip_tracks=true&albums_limit=1000")).json()
+        self.assertEqual([a["id"] for a in body["albums"]["items"]], [*range(1, 101), *range(201, 251)])
+
     # ── who may ask ──
 
     async def test_a_website_is_not_let_in(self):
