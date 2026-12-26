@@ -1187,6 +1187,43 @@ Kind of like recommendations, except they are usually 60 tracks.
 }
 ```
 
+### `GET /artist/about/`
+
+#### Params
+
+- `id`: `int` (required) - artist ID.
+
+#### Response
+
+`fans` is the number Tidal's website shows under an artist's name, `followers` the number of accounts that follow them. Whatever Tidal does not say is `null`, or an empty list. The biography is as Tidal writes it, with `[wimpLink artistId="…"]` around names and `<br/>` between lines.
+
+`200 OK`
+
+```json
+{
+  "version": "2.10",
+  "artist": {
+    "id": 4928612,
+    "name": "Young Dolph",
+    "picture": "c80ec424-1796-4da5-9e6e-f032d9e65501",
+    "popularity": 81,
+    "artistRoles": [
+      { "categoryId": -1, "category": "Artist" },
+      <truncated>
+    ]
+  },
+  "fans": 61410,
+  "followers": 210003,
+  "biography": {
+    "text": "South Memphis rapper [wimpLink artistId=\"4928612\"]Young Dolph[/wimpLink] became <truncated>",
+    "source": "TiVo"
+  },
+  "links": [
+    { "siteName": "INSTAGRAM", "url": "https://www.instagram.com/<truncated>" }
+  ]
+}
+```
+
 ### `GET /album/similar/`
 
 #### Params
