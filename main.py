@@ -1049,9 +1049,9 @@ async def widevine_proxy(request: Request):
 
 
 @app.get("/recommendations/")
-async def get_recommendations(id: int):
+async def get_recommendations(id: int, limit: int = Query(default=20, ge=1, le=100)):
     recommendations_url = f"https://api.tidal.com/v1/tracks/{id}/recommendations"
-    params = {"limit": "20", "countryCode": COUNTRY_CODE}
+    params = {"limit": str(limit), "countryCode": COUNTRY_CODE}
     return await make_request(recommendations_url, params=params)
 
 

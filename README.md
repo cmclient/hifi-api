@@ -428,11 +428,12 @@ Returns the DRM license response.
 
 ### `GET /recommendations/`
 
-Finds recommendations to play, given a song. Similar to the mix. Returns 20 songs.
+Finds recommendations to play, given a song. Similar to the mix.
 
 #### Params
 
 - `id`: `int` (required) - Tidal track ID.
+- `limit`: `int` (optional, default `20`, min `1`, max `100`) - how many songs to return. Tidal has up to about a hundred for a song.
 
 #### Response
 

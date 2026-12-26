@@ -317,6 +317,18 @@ class Reliability(unittest.IsolatedAsyncioTestCase):
         body = (await self.get("/artist/?f=1&skip_tracks=true&albums_limit=1000")).json()
         self.assertEqual([a["id"] for a in body["albums"]["items"]], [*range(1, 101), *range(201, 251)])
 
+    async def test_as_many_recommendations_as_asked_for(self):
+        def answer(request):
+            if request.url.host == "auth.tidal.com":
+                return self.tidal(request)
+            return httpx.Response(200, json={"items": [{"track": {"id": n}} for n in range(int(httpx.QueryParams(request.url.query)["limit"]))]})
+
+        main._http_client = httpx.AsyncClient(transport=httpx.MockTransport(answer))
+        self.addAsyncCleanup(main._http_client.aclose)
+        for path, count in [("/recommendations/?id=1", 20), ("/recommendations/?id=1&limit=100", 100)]:
+            self.assertEqual(len((await self.get(path)).json()["data"]["items"]), count)
+        self.assertEqual((await self.get("/recommendations/?id=1&limit=101")).status_code, 422)
+
     # ── who may ask ──
 
     async def test_a_website_is_not_let_in(self):
