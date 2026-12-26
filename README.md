@@ -1224,6 +1224,158 @@ Kind of like recommendations, except they are usually 60 tracks.
 }
 ```
 
+### `GET /artist/appearances/`
+
+The releases of others that an artist is on, newest first.
+
+#### Params
+
+- `id`: `int` (required) - artist ID.
+- `limit`: `int` (optional, default `50`, max `100`).
+- `offset`: `int` (optional, default `0`).
+
+#### Response
+
+`200 OK`
+
+```json
+{
+  "version": "2.10",
+  "albums": { "limit": 50, "offset": 0, "totalNumberOfItems": 464, "items": [ <truncated> ] }
+}
+```
+
+### `GET /artist/credits/`
+
+The songs somebody worked on, with what they did there. Anyone with an ID in `/track/credits/` can be asked about, also those who are no artist of their own.
+
+#### Params
+
+- `id`: `int` (required) - artist ID.
+- `limit`: `int` (optional, default `50`, max `50`).
+- `offset`: `int` (optional, default `0`).
+
+#### Response
+
+`200 OK`
+
+```json
+{
+  "version": "2.10",
+  "artist": { "id": 4928612, "name": "Young Dolph", "picture": "c80ec424-1796-4da5-9e6e-f032d9e65501" },
+  "limit": 50,
+  "offset": 0,
+  "totalNumberOfItems": 157,
+  "items": [
+    {
+      "item": { "id": 95109982, "title": "Major", <truncated> },
+      "type": "track",
+      "roles": [ { "name": "Vocals", "category": "Performer", "categoryId": 11 } ]
+    },
+    <truncated>
+  ]
+}
+```
+
+### `GET /track/credits/`
+
+#### Params
+
+- `id`: `int` (required) - track ID.
+
+#### Response
+
+An empty list where Tidal has no credits. Not everybody has an `id`.
+
+`200 OK`
+
+```json
+{
+  "version": "2.10",
+  "credits": [
+    { "type": "Producer", "contributors": [ { "name": "David Gilmour", "id": 9306 }, { "name": "Roger Waters", "id": 3865 } ] },
+    <truncated>
+  ]
+}
+```
+
+### `GET /suggestions/`
+
+What a search box may offer while somebody types.
+
+#### Params
+
+- `q`: `str` (required) - what has been typed so far.
+
+#### Response
+
+`topHits` has artists, albums, tracks and playlists in one list. The searches this Tidal account made before, which Tidal answers as well, are left out.
+
+`200 OK`
+
+```json
+{
+  "version": "2.10",
+  "suggestions": [ "young dolph", "young deenay", "young dolph preach" ],
+  "topHits": [ { "type": "ARTISTS", "value": { "id": 4928612, "name": "Young Dolph", <truncated> } }, <truncated> ]
+}
+```
+
+### `GET /page/`
+
+A page of Tidal's own Explore: rows of modules, each a list of playlists, albums, tracks or artists, or links to more pages.
+
+#### Params
+
+- `path`: `str` (optional, default `explore`) - `home`, `explore_new_music`, `genre_hip_hop`, `mood_party`, `m_1990s` and so on, as a link's `apiPath` has it; a module's `showMore.apiPath` for all of its list; or its `dataApiPath` for a part of it.
+- `limit`: `int` (optional, default `50`, max `50`) - with a `dataApiPath` only.
+- `offset`: `int` (optional, default `0`) - with a `dataApiPath` only.
+
+#### Response
+
+`200 OK`
+
+```json
+{
+  "version": "2.10",
+  "page": {
+    "title": "Hip-Hop",
+    "rows": [
+      {
+        "modules": [
+          {
+            "type": "ALBUM_LIST",
+            "title": "New Albums",
+            "pagedList": { "dataApiPath": "pages/data/cdfb6066-16e3-4005-8b70-01209dc2bb64", "totalNumberOfItems": 467, "items": [ <truncated> ] },
+            "showMore": { "title": "View all", "apiPath": "pages/single-module-page/<truncated>" }
+          }
+        ]
+      },
+      <truncated>
+    ]
+  }
+}
+```
+
+### `GET /album/review/`
+
+#### Params
+
+- `id`: `int` (required) - album ID.
+
+#### Response
+
+`review` is `null` where Tidal has nothing about the album. Names in the text are marked the way they are in a biography.
+
+`200 OK`
+
+```json
+{
+  "version": "2.10",
+  "review": { "text": "<truncated>", "source": "TiVo" }
+}
+```
+
 ### `GET /album/similar/`
 
 #### Params

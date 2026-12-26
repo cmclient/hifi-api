@@ -369,6 +369,55 @@ class Reliability(unittest.IsolatedAsyncioTestCase):
         body = (await self.get("/artist/about/?id=1")).json()
         self.assertEqual((body["fans"], body["biography"], body["links"]), (256, None, []))
 
+    def catalog(self, answers):
+        """Tidal's catalogue, each address with a (status, body) of its own, and what was asked of it."""
+        asked = []
+
+        def answer(request):
+            if request.url.host == "auth.tidal.com":
+                return self.tidal(request)
+            asked.append(request.url)
+            status, body = answers.get(request.url.path, self.GONE)
+            return httpx.Response(status, json=body)
+
+        main._http_client = httpx.AsyncClient(transport=httpx.MockTransport(answer))
+        self.addAsyncCleanup(main._http_client.aclose)
+        return asked
+
+    CREDITED = (200, {"rows": [
+        {"modules": [{"type": "CONTRIBUTOR_HEADER", "artist": {"name": "A", "picture": "p"}}]},
+        {"modules": [{"type": "ITEM_LIST_WITH_ROLES", "pagedList": {"dataApiPath": "pages/data/x?artistId=1", "limit": 50, "totalNumberOfItems": 60, "items": [{"item": {"id": 1}}]}}]},
+    ]})
+
+    async def test_what_somebody_worked_on(self):
+        asked = self.catalog({"/v1/pages/contributor": self.CREDITED, "/v1/pages/data/x": (200, {"totalNumberOfItems": 60, "items": [{"item": {"id": 2}}]})})
+        body = (await self.get("/artist/credits/?id=1")).json()
+        self.assertEqual((body["artist"]["name"], body["totalNumberOfItems"], body["items"]), ("A", 60, [{"item": {"id": 1}}]))
+        self.assertEqual(len(asked), 1)
+        body = (await self.get("/artist/credits/?id=1&offset=50")).json()
+        self.assertEqual(body["items"], [{"item": {"id": 2}}])
+        self.assertEqual((asked[-1].params["offset"], asked[-1].params["artistId"]), ("50", "1"))
+
+    async def test_suggestions_keep_the_account_s_own_searches(self):
+        self.catalog({"/v2/suggestions/": (200, {"history": [{"query": "mine"}], "suggestions": [{"query": "a b"}], "directHits": [{"type": "ARTISTS", "value": {"id": 1}}]})})
+        response = await self.get("/suggestions/?q=a")
+        self.assertNotIn("mine", response.text)
+        self.assertEqual((response.json()["suggestions"], len(response.json()["topHits"])), (["a b"], 1))
+
+    async def test_a_page_goes_by_its_path_and_nothing_else_does(self):
+        asked = self.catalog({"/v1/pages/genre_pop": (200, {"rows": []}), "/v1/pages/data/" + "a" * 36: (200, {"items": []})})
+        self.assertEqual((await self.get("/page/?path=pages/genre_pop")).json()["page"], {"rows": []})
+        self.assertEqual((await self.get("/page/?path=data/" + "a" * 36 + "&offset=50")).status_code, 200)
+        self.assertEqual(asked[-1].params["offset"], "50")
+        for path in ("../users/1", "genre_pop?x=1", "data/x", "https://example.com"):
+            self.assertEqual((await self.get("/page/?" + str(httpx.QueryParams({"path": path})))).status_code, 400)
+        self.assertEqual(len(asked), 2)
+
+    async def test_an_album_nobody_wrote_about(self):
+        self.catalog({"/v1/albums/1/review": (200, {"text": "Good.", "source": "TiVo"})})
+        self.assertEqual((await self.get("/album/review/?id=1")).json()["review"], {"text": "Good.", "source": "TiVo"})
+        self.assertIsNone((await self.get("/album/review/?id=2")).json()["review"])
+
     async def test_about_an_artist_who_is_gone(self):
         self.about(self.GONE, self.GONE)
         self.assertEqual((await self.get("/artist/about/?id=1")).status_code, 404)

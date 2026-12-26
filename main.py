@@ -815,9 +815,9 @@ _catalog_cache = CatalogCache(int(float(os.getenv("CACHE_MAX_MB") or 64) * 1024 
 _CACHE_SECONDS = [
     (re.compile(pattern), seconds)
     for pattern, seconds in (
-        (r"/v[12]/search|/v1/playlists/", 5 * 60),
-        (r"/v1/tracks/\d+/recommendations$|/v[12]/artists?/|/v1/pages/mix$|/relationships/similar", 30 * 60),
-        (r"/v1/tracks(/\d+/?)?$|/v1/albums/|/v1/pages/album$", 60 * 60),
+        (r"/v[12]/search|/v2/suggestions|/v1/playlists/", 5 * 60),
+        (r"/v1/tracks(/\d+/?|/\d+/credits)?$|/v1/albums/|/v1/pages/album$", 60 * 60),
+        (r"/v1/tracks/\d+/recommendations$|/v[12]/artists?/|/v1/pages/|/relationships/similar", 30 * 60),
     )
 ]
 
@@ -1377,6 +1377,122 @@ async def get_artist_about(id: int = Query(..., description="Artist ID")):
             if link.get("href") and (link.get("meta") or {}).get("type") != "TIDAL_SHARING"
         ],
     }
+
+
+@app.get("/artist/appearances/")
+async def get_artist_appearances(
+    id: int = Query(..., description="Artist ID"),
+    limit: int = Query(default=50, ge=1, le=100),
+    offset: int = Query(default=0, ge=0),
+):
+    """The releases of others that an artist is on, newest first."""
+    payload, _, _ = await authed_get_json(
+        f"https://api.tidal.com/v1/artists/{id}/albums",
+        params={"countryCode": COUNTRY_CODE, "filter": "COMPILATIONS", "limit": limit, "offset": offset},
+    )
+    return {"version": API_VERSION, "albums": payload}
+
+
+# What a page or the data behind it is asked with.
+_PAGE_PARAMS = {"countryCode": COUNTRY_CODE, "locale": "en_US", "deviceType": "BROWSER"}
+
+
+@app.get("/artist/credits/")
+async def get_artist_credits(
+    id: int = Query(..., description="Artist ID"),
+    limit: int = Query(default=50, ge=1, le=50),
+    offset: int = Query(default=0, ge=0),
+):
+    """
+    The songs somebody worked on, with what they did there. That goes for anyone
+    with an ID in a track's credits: a producer has no page to play from, but has this.
+    """
+    page, token, cred = await authed_get_json(
+        "https://api.tidal.com/v1/pages/contributor", params={**_PAGE_PARAMS, "artistId": id}
+    )
+    modules = [module for row in page.get("rows") or [] for module in row.get("modules") or []]
+    artist = next((module["artist"] for module in modules if module.get("artist")), {})
+    listed = next((module["pagedList"] for module in modules if module.get("type") == "ITEM_LIST_WITH_ROLES" and module.get("pagedList")), {})
+    # The page has the first fifty on it; the rest are asked for by an address it gives.
+    if listed.get("dataApiPath") and (offset or limit != listed.get("limit")):
+        address, _, _ = listed["dataApiPath"].partition("?")
+        listed, _, _ = await authed_get_json(
+            f"https://api.tidal.com/v1/{address}",
+            params={**_PAGE_PARAMS, "artistId": id, "limit": limit, "offset": offset},
+            token=token,
+            cred=cred,
+        )
+    return {
+        "version": API_VERSION,
+        "artist": {"id": id, "name": artist.get("name"), "picture": artist.get("picture")},
+        "limit": limit,
+        "offset": offset,
+        "totalNumberOfItems": listed.get("totalNumberOfItems") or 0,
+        "items": listed.get("items") or [],
+    }
+
+
+@app.get("/track/credits/")
+async def get_track_credits(id: int = Query(..., description="Track ID")):
+    """Everybody who worked on a track, by what they did. Many have an artist ID of their own."""
+    payload, _, _ = await authed_get_json(
+        f"https://api.tidal.com/v1/tracks/{id}/credits",
+        params={"countryCode": COUNTRY_CODE, "limit": 100, "includeContributors": "true"},
+    )
+    return {"version": API_VERSION, "credits": payload if isinstance(payload, list) else []}
+
+
+@app.get("/suggestions/")
+async def get_suggestions(q: str = Query(..., min_length=1, max_length=200, description="What has been typed so far")):
+    """What a search box may offer while somebody types: how the words go on, and what they already match."""
+    payload, _, _ = await authed_get_json(
+        "https://api.tidal.com/v2/suggestions/",
+        params={**_PAGE_PARAMS, "platform": "WEB", "query": q, "explicit": "true", "hybrid": "true"},
+        headers={"x-tidal-client-version": WEB_CLIENT_VERSION},
+    )
+    # Tidal's own `history` is left out: it is what this account has searched for, whoever asks.
+    return {
+        "version": API_VERSION,
+        "suggestions": [s["query"] for s in payload.get("suggestions") or [] if s.get("query")],
+        "topHits": payload.get("directHits") or [],
+    }
+
+
+# A page by its name, the one behind a "View all", or the rest of a list on either.
+_PAGE_PATH = re.compile(r"[a-z0-9_]{1,64}|single-module-page/[0-9a-f-]{36}/\d{1,6}/[0-9a-f-]{36}/\d{1,4}|data/[0-9a-f-]{36}")
+
+
+@app.get("/page/")
+async def get_page(
+    path: str = Query(default="explore", description="e.g. explore, home, genre_hip_hop, mood_party, m_1990s"),
+    limit: int = Query(default=50, ge=1, le=50),
+    offset: int = Query(default=0, ge=0),
+):
+    """
+    A page of Tidal's own Explore, as its website gets it: rows of modules, each
+    a list of playlists, albums, tracks, artists or links to more pages. `path`
+    is what those links and the lists call `apiPath` and `dataApiPath`.
+    """
+    path = path.removeprefix("pages/")
+    if not _PAGE_PATH.fullmatch(path):
+        raise HTTPException(status_code=400, detail="That is not the path of a page")
+    params = {**_PAGE_PARAMS, "limit": limit, "offset": offset} if path.startswith("data/") else _PAGE_PARAMS
+    payload, _, _ = await authed_get_json(f"https://api.tidal.com/v1/pages/{path}", params=params)
+    return {"version": API_VERSION, "page": payload}
+
+
+@app.get("/album/review/")
+async def get_album_review(id: int = Query(..., description="Album ID")):
+    """What Tidal has written about an album, or null where it has nothing."""
+    try:
+        payload, _, _ = await authed_get_json(f"https://api.tidal.com/v1/albums/{id}/review", params={"countryCode": COUNTRY_CODE})
+    except HTTPException as e:
+        # The same answer as for an album that does not exist, which nobody asks about here.
+        if e.status_code != 404:
+            raise
+        payload = {}
+    text = payload.get("text")
+    return {"version": API_VERSION, "review": {"text": text, "source": payload.get("source")} if text else None}
 
 
 @app.get("/album/similar/")
