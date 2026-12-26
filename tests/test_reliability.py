@@ -329,6 +329,50 @@ class Reliability(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(len((await self.get(path)).json()["data"]["items"]), count)
         self.assertEqual((await self.get("/recommendations/?id=1&limit=101")).status_code, 422)
 
+    def about(self, page, artist):
+        """Tidal's two answers about artist 1, each a (status, body)."""
+
+        def answer(request):
+            if request.url.host == "auth.tidal.com":
+                return self.tidal(request)
+            if request.url.host == "openapi.tidal.com":
+                return httpx.Response(artist[0], json=artist[1])
+            # Without a version Tidal answers 400.
+            self.assertTrue(request.headers["x-tidal-client-version"])
+            return httpx.Response(page[0], json=page[1])
+
+        main._http_client = httpx.AsyncClient(transport=httpx.MockTransport(answer))
+        self.addAsyncCleanup(main._http_client.aclose)
+
+    PAGE = (200, {"header": {"listeners": 256, "followersAmount": 512}, "item": {"data": {"name": "A", "picture": None, "selectedAlbumCoverFallback": "p", "popularity": 44}}})
+    ARTIST = (200, {
+        "data": {"attributes": {"name": "A", "popularity": 0.441, "numberOfFollowers": 512, "externalLinks": [
+            {"href": "https://tiktok.com/@a", "meta": {"type": "TIKTOK"}},
+            {"href": "https://tidal.com/browse/artist/1", "meta": {"type": "TIDAL_SHARING"}},
+        ]}},
+        "included": [{"type": "artistBiographies", "attributes": {"text": "Born.", "source": "TiVo"}}],
+    })
+    GONE = (404, {"status": 404, "subStatus": 2001})
+
+    async def test_about_an_artist(self):
+        self.about(self.PAGE, self.ARTIST)
+        body = (await self.get("/artist/about/?id=1")).json()
+        self.assertEqual((body["fans"], body["followers"], body["artist"]["popularity"], body["artist"]["picture"]), (256, 512, 44, "p"))
+        self.assertEqual(body["biography"], {"text": "Born.", "source": "TiVo"})
+        self.assertEqual(body["links"], [{"siteName": "TIKTOK", "url": "https://tiktok.com/@a"}])
+
+    async def test_about_an_artist_with_half_an_answer(self):
+        self.about(self.GONE, self.ARTIST)
+        body = (await self.get("/artist/about/?id=1")).json()
+        self.assertEqual((body["fans"], body["followers"], body["artist"]["popularity"]), (None, 512, 44))
+        self.about(self.PAGE, self.GONE)
+        body = (await self.get("/artist/about/?id=1")).json()
+        self.assertEqual((body["fans"], body["biography"], body["links"]), (256, None, []))
+
+    async def test_about_an_artist_who_is_gone(self):
+        self.about(self.GONE, self.GONE)
+        self.assertEqual((await self.get("/artist/about/?id=1")).status_code, 404)
+
     # ── who may ask ──
 
     async def test_a_website_is_not_let_in(self):

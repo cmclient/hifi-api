@@ -153,6 +153,8 @@ MAX_PROXY_CANDIDATES = 10
 _PROXY_TEST_CONCURRENCY = 5
 _max_retries_raw = os.getenv("MAX_RETRIES", "2")
 USER_AGENT = os.getenv("USER_AGENT", "okhttp/5.3.2")
+# The page of an artist is only given to a client that says which one it is.
+WEB_CLIENT_VERSION = os.getenv("WEB_CLIENT_VERSION", "2026.12.10")
 
 
 def _tidal_headers(extra: dict | None = None) -> dict:
@@ -814,7 +816,7 @@ _CACHE_SECONDS = [
     (re.compile(pattern), seconds)
     for pattern, seconds in (
         (r"/v[12]/search|/v1/playlists/", 5 * 60),
-        (r"/v1/tracks/\d+/recommendations$|/v1/artists/|/v1/pages/mix$|/relationships/similar", 30 * 60),
+        (r"/v1/tracks/\d+/recommendations$|/v[12]/artists?/|/v1/pages/mix$|/relationships/similar", 30 * 60),
         (r"/v1/tracks(/\d+/?)?$|/v1/albums/|/v1/pages/album$", 60 * 60),
     )
 ]
@@ -843,6 +845,7 @@ async def authed_get_json(
     token: Optional[str] = None,
     cred: Optional[dict] = None,
     catalog: bool = True,
+    headers: Optional[dict] = None,
 ):
     """
     Perform an authenticated GET. Returns payload with updated token/cred.
@@ -850,11 +853,11 @@ async def authed_get_json(
     """
     seconds = _cache_seconds(url) if catalog and _catalog_cache.max_bytes > 0 else 0
     if not seconds:
-        resp, token, cred = await _authed_get(url, params, token, cred, catalog)
+        resp, token, cred = await _authed_get(url, params, token, cred, catalog, headers)
         return resp.json(), token, cred
 
     async def fetch() -> bytes:
-        resp, _, _ = await _authed_get(url, params, token, cred, catalog)
+        resp, _, _ = await _authed_get(url, params, token, cred, catalog, headers)
         resp.json()  # Only what can be read again is worth keeping.
         return resp.content
 
@@ -862,7 +865,14 @@ async def authed_get_json(
     return json.loads(await _catalog_cache.get(key, seconds, fetch)), token, cred
 
 
-async def _authed_get(url: str, params: Optional[dict], token: Optional[str], cred: Optional[dict], catalog: bool):
+async def _authed_get(
+    url: str,
+    params: Optional[dict],
+    token: Optional[str],
+    cred: Optional[dict],
+    catalog: bool,
+    headers: Optional[dict] = None,
+):
     """
     One GET, with a new token if Tidal turns the first one down, and again later
     if it asks for patience. Returns the response with updated token/cred.
@@ -877,7 +887,7 @@ async def _authed_get(url: str, params: Optional[dict], token: Optional[str], cr
 
     try:
         while True:
-            resp = await client.get(url, headers={"authorization": f"Bearer {token}"}, params=params)
+            resp = await client.get(url, headers={**(headers or {}), "authorization": f"Bearer {token}"}, params=params)
             _log_response("GET", url, resp)
 
             if resp.status_code == 401 and not renewed and not _is_about_the_song(resp):
@@ -1308,6 +1318,64 @@ async def get_similar_artists(
     return {
         "version": API_VERSION,
         "artists": [resolve_artist(e) for e in payload.get("data", [])]
+    }
+
+
+@app.get("/artist/about/")
+async def get_artist_about(id: int = Query(..., description="Artist ID")):
+    """What Tidal says about an artist: fans, followers, the biography and their pages elsewhere.
+
+    What its website calls fans is named `listeners` in the first answer; the
+    second has the rest. Either will do on its own, with nulls for the other.
+    """
+    page, about = await asyncio.gather(
+        authed_get_json(
+            f"https://api.tidal.com/v2/artist/{id}",
+            params={"countryCode": COUNTRY_CODE, "locale": "en_US", "deviceType": "BROWSER", "platform": "WEB"},
+            headers={"x-tidal-client-version": WEB_CLIENT_VERSION},
+        ),
+        authed_get_json(
+            f"https://openapi.tidal.com/v2/artists/{id}",
+            params={"countryCode": COUNTRY_CODE, "include": "biography"},
+        ),
+        return_exceptions=True,
+    )
+    if isinstance(page, BaseException) and isinstance(about, BaseException):
+        raise about
+
+    header = item = attributes = {}
+    biography = None
+    if not isinstance(page, BaseException):
+        header = page[0].get("header") or {}
+        item = (page[0].get("item") or {}).get("data") or {}
+    if not isinstance(about, BaseException):
+        attributes = (about[0].get("data") or {}).get("attributes") or {}
+        texts = [i.get("attributes") or {} for i in about[0].get("included") or [] if i.get("type") == "artistBiographies"]
+        if texts and texts[0].get("text"):
+            biography = {"text": texts[0]["text"], "source": texts[0].get("source")}
+
+    popularity = item.get("popularity")
+    if popularity is None and attributes.get("popularity") is not None:
+        popularity = round(attributes["popularity"] * 100)
+    followers = header.get("followersAmount")
+    return {
+        "version": API_VERSION,
+        "artist": {
+            "id": id,
+            "name": item.get("name") or attributes.get("name"),
+            "picture": item.get("picture") or item.get("selectedAlbumCoverFallback"),
+            "popularity": popularity,
+            "artistRoles": item.get("artistRoles") or [],
+        },
+        "fans": header.get("listeners"),
+        "followers": attributes.get("numberOfFollowers") if followers is None else followers,
+        "biography": biography,
+        "links": [
+            {"siteName": (link.get("meta") or {}).get("type"), "url": link["href"]}
+            for link in attributes.get("externalLinks") or []
+            # The last one always leads back to Tidal.
+            if link.get("href") and (link.get("meta") or {}).get("type") != "TIDAL_SHARING"
+        ],
     }
 
 
